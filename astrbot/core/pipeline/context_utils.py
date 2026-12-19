@@ -7,13 +7,36 @@ from astrbot import logger
 from astrbot.core.message.interactive_ui import ViewResult, emit_view
 from astrbot.core.message.message_event_result import CommandResult, MessageEventResult
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
-from astrbot.core.star.star import star_map
+from astrbot.core.star.star import PluginRuntimeKind, star_map
 from astrbot.core.star.star_handler import (
     EventType,
     StarHandlerMetadata,
     star_handlers_registry,
 )
 from astrbot.core.utils.plugin_scope import PluginInvocation, plugin_id_for_callback
+
+
+async def prepare_handler_media(
+    event: AstrMessageEvent, module: str | None = None
+) -> None:
+    """Preserve local image and WAV fields before a native callback sees them.
+
+    Args:
+        event: Event with optional deferred preprocessing. Parallel tools may be
+            the first consumers of the same event.
+        module: Registered callback owner. SDK callbacks receive references.
+    """
+    resources = getattr(event, "_temporary_resources", None)
+    if not isinstance(resources, dict) or prepare_handler_media not in resources:
+        return
+    owner = star_map.get(module) if module else None
+    if owner is not None and owner.runtime_kind == PluginRuntimeKind.SDK:
+        return
+    lock, prepare = resources[prepare_handler_media]
+    async with lock:
+        if prepare_handler_media in resources:
+            await prepare(event)
+            resources.pop(prepare_handler_media, None)
 
 
 async def call_handler(
@@ -42,6 +65,7 @@ async def call_handler(
     ready_to_call = None  # 一个协程或者异步生成器
 
     try:
+        await prepare_handler_media(event, module)
         ready_to_call = handler(event, *args, **kwargs)
     except TypeError:
         logger.error(
@@ -152,6 +176,7 @@ async def call_event_hook(
                 logger.debug(
                     f"hook({hook_type.name}) -> {plugin_name} - {handler.handler_name}",
                 )
+                await prepare_handler_media(event, handler.handler_module_path)
                 with call, call.scope():
                     await handler.handler(event, *args, **kwargs)
             except BaseException as exc:
